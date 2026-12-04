@@ -37,6 +37,12 @@
 #include <math.h>
 #include <thread>
 #include <fstream>
+#include <unordered_set>
+#include <malloc.h>
+#include <filesystem>
+#include <deque>
+#include <atomic>
+#include <unordered_map>
 #include <csignal>
 #include <chrono>
 #include <unistd.h>
@@ -53,6 +59,7 @@
 #include <pcl/point_types.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
+#include <pcl/common/io.h>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <std_srvs/srv/trigger.hpp>
@@ -97,6 +104,19 @@ int    iterCount = 0, feats_down_size = 0, NUM_MAX_ITERATIONS = 0, laserCloudVal
 bool   point_selected_surf[100000] = {0};
 bool   lidar_pushed, flg_first_scan = true, flg_exit = false, flg_EKF_inited;
 bool   scan_pub_en = false, dense_pub_en = false, scan_body_pub_en = false;
+// /Laser_map (and /map_save) keeps one point per map_voxel_size cube; 0 adds every scan whole.
+double map_voxel_size = 0.0;
+std::unordered_set<int64_t> map_voxels;
+// /Laser_map carries only the points added since the last message; nothing is kept in RAM.
+bool map_pub_incremental = false;
+// After the local map box deletes points: give the freed memory back to the system (glibc keeps
+// it for reuse otherwise, so the RSS stays at the largest ikd-tree so far).
+bool trim_after_delete = false;
+// Our paging: what the local map box deletes is written to tile files instead of being lost, and
+// read back into the ikd-tree when the box comes back over it. "" = off (deleted points are lost).
+std::string paging_dir;
+double paging_tile = 20.0;                  // m, tile side
+std::unordered_set<int64_t> paged_tiles;    // tiles with points on disk (not in the ikd-tree)
 bool    is_first_lidar = true;
 
 vector<vector<int>>  pointSearchInd_surf; 
@@ -232,6 +252,248 @@ void points_cache_collect()
 
 BoxPointType LocalMap_Points;
 bool Localmap_Initialized = false;
+
+// Our voxel list (map_voxel_size) keeps only the cubes inside the local map box: a place left
+// behind and seen again is sent once more on /Laser_map, which bag_to_map removes. So the list is
+// as small as the box instead of growing with the mission. Returns how many cubes it dropped.
+int prune_map_voxels()
+{
+    const int64_t mask = (int64_t(1) << 21) - 1, offset = int64_t(1) << 20;
+    int removed = 0;
+    for (auto it = map_voxels.begin(); it != map_voxels.end();)
+    {
+        const int64_t key = *it;
+        const int64_t index[3] = {((key >> 42) & mask) - offset, ((key >> 21) & mask) - offset,
+                                  (key & mask) - offset};
+        bool inside = true;
+        for (int i = 0; i < 3; i++)
+        {
+            const double centre = (index[i] + 0.5) * map_voxel_size;
+            if (centre < LocalMap_Points.vertex_min[i] || centre > LocalMap_Points.vertex_max[i])
+                inside = false;
+        }
+        if (inside) ++it;
+        else { it = map_voxels.erase(it); ++removed; }
+    }
+    map_voxels.rehash(0);  // fewer buckets too
+    return removed;
+}
+
+// --- paging: tiles of paging_tile m, one file each (x y z floats), a point either in the
+// ikd-tree or in its tile file, never both ---
+
+const int64_t TILE_MASK = (int64_t(1) << 21) - 1, TILE_OFFSET = int64_t(1) << 20;
+
+int64_t tile_key(float x, float y, float z)
+{
+    const int64_t ix = static_cast<int64_t>(std::floor(x / paging_tile)) + TILE_OFFSET;
+    const int64_t iy = static_cast<int64_t>(std::floor(y / paging_tile)) + TILE_OFFSET;
+    const int64_t iz = static_cast<int64_t>(std::floor(z / paging_tile)) + TILE_OFFSET;
+    return (ix << 42) | (iy << 21) | iz;
+}
+
+std::string tile_path(int64_t key) { return paging_dir + "/" + std::to_string(key) + ".bin"; }
+
+bool tile_overlaps(int64_t key, const BoxPointType &box)
+{
+    const int64_t index[3] = {((key >> 42) & TILE_MASK) - TILE_OFFSET,
+                              ((key >> 21) & TILE_MASK) - TILE_OFFSET, (key & TILE_MASK) - TILE_OFFSET};
+    for (int i = 0; i < 3; i++)
+        if ((index[i] + 1) * paging_tile < box.vertex_min[i] || index[i] * paging_tile > box.vertex_max[i])
+            return false;
+    return true;
+}
+
+bool inside(const float *p, const BoxPointType &box)
+{
+    for (int i = 0; i < 3; i++)
+        if (p[i] < box.vertex_min[i] || p[i] > box.vertex_max[i]) return false;
+    return true;
+}
+
+// The disk work runs in a thread of its own; only it touches paged_tiles and the files. The mapping
+// loop reads the points out of the ikd-tree before the box deletes them (the ikd-tree is not shared
+// with that thread) and adds the points read back, PAGE_IN_PER_SCAN at a time.
+struct PagingJob
+{
+    std::vector<std::pair<int64_t, std::vector<float>>> writes;  // tile -> x y z to append
+    bool load = false;
+    BoxPointType load_box;  // then read back what the tiles hold inside this box
+};
+std::mutex paging_mutex;
+std::condition_variable paging_cv;
+std::deque<PagingJob> paging_jobs;
+std::deque<float> paged_ready;              // x y z read back, waiting for the ikd-tree
+std::atomic<size_t> paged_tile_count{0};
+bool page_in_spilled = false;               // queue overflowed: read the box's tiles again once it drains
+size_t paged_in_total = 0;
+double page_in_max_ms = 0.0;
+const size_t PAGE_IN_PER_SCAN = 5000;       // points added to the ikd-tree per scan
+const size_t PAGE_IN_QUEUE_MAX = 200000;    // points waiting; more go back to the disk
+
+void paging_submit(PagingJob job)
+{
+    {
+        std::lock_guard<std::mutex> lock(paging_mutex);
+        paging_jobs.push_back(std::move(job));
+    }
+    paging_cv.notify_one();
+}
+
+void paging_worker()
+{
+    while (true)
+    {
+        PagingJob job;
+        {
+            std::unique_lock<std::mutex> lock(paging_mutex);
+            paging_cv.wait(lock, [] { return !paging_jobs.empty(); });
+            job = std::move(paging_jobs.front());
+            paging_jobs.pop_front();
+        }
+        for (const auto &[key, xyz] : job.writes)
+        {
+            std::ofstream file(tile_path(key), std::ios::binary | std::ios::app);
+            file.write(reinterpret_cast<const char *>(xyz.data()), xyz.size() * sizeof(float));
+            paged_tiles.insert(key);
+        }
+        if (job.load)
+        {
+            std::vector<float> ready;
+            for (auto it = paged_tiles.begin(); it != paged_tiles.end();)
+            {
+                if (!tile_overlaps(*it, job.load_box)) { ++it; continue; }
+                std::ifstream in(tile_path(*it), std::ios::binary | std::ios::ate);
+                std::vector<float> xyz(in.tellg() / sizeof(float)), keep;
+                in.seekg(0);
+                in.read(reinterpret_cast<char *>(xyz.data()), xyz.size() * sizeof(float));
+                in.close();
+                for (size_t i = 0; i + 2 < xyz.size(); i += 3)
+                {
+                    auto &to = inside(&xyz[i], job.load_box) ? ready : keep;
+                    to.insert(to.end(), {xyz[i], xyz[i + 1], xyz[i + 2]});
+                }
+                if (keep.empty())
+                {
+                    std::filesystem::remove(tile_path(*it));
+                    it = paged_tiles.erase(it);
+                }
+                else
+                {
+                    std::ofstream out(tile_path(*it), std::ios::binary | std::ios::trunc);
+                    out.write(reinterpret_cast<const char *>(keep.data()), keep.size() * sizeof(float));
+                    ++it;
+                }
+            }
+            if (!ready.empty())
+            {
+                std::lock_guard<std::mutex> lock(paging_mutex);
+                paged_ready.insert(paged_ready.end(), ready.begin(), ready.end());
+            }
+        }
+        paged_tile_count = paged_tiles.size();
+    }
+}
+
+// Mapping loop, before the box deletes them: the points of the boxes to the disk thread, which then
+// reads back what the new box covers. Returns how many points went out.
+int page_out(const vector<BoxPointType> &boxes, const BoxPointType &new_box)
+{
+    std::unordered_map<int64_t, std::vector<float>> by_tile;
+    int count = 0;
+    for (const auto &box : boxes)
+    {
+        PointVector points;
+        ikdtree.Box_Search(box, points);
+        for (const auto &p : points)
+        {
+            auto &xyz = by_tile[tile_key(p.x, p.y, p.z)];
+            xyz.insert(xyz.end(), {p.x, p.y, p.z});
+        }
+        count += points.size();
+    }
+    PagingJob job;
+    job.writes.assign(by_tile.begin(), by_tile.end());
+    job.load = true;
+    job.load_box = new_box;
+    paging_submit(std::move(job));
+    return count;
+}
+
+// Mapping loop, every scan: up to PAGE_IN_PER_SCAN points read back into the ikd-tree. Points the
+// box has left in the meantime go back to the disk.
+void page_in_some()
+{
+    std::vector<float> xyz, excess;
+    {
+        std::lock_guard<std::mutex> lock(paging_mutex);
+        const size_t n = std::min(paged_ready.size(), PAGE_IN_PER_SCAN * 3);
+        xyz.assign(paged_ready.begin(), paged_ready.begin() + n);
+        paged_ready.erase(paged_ready.begin(), paged_ready.begin() + n);
+        if (paged_ready.size() > PAGE_IN_QUEUE_MAX * 3)  // fast motion: the newest wait on disk again
+        {
+            excess.assign(paged_ready.begin() + PAGE_IN_QUEUE_MAX * 3, paged_ready.end());
+            paged_ready.resize(PAGE_IN_QUEUE_MAX * 3);
+        }
+    }
+    if (!excess.empty())
+    {
+        page_in_spilled = true;
+        std::unordered_map<int64_t, std::vector<float>> back;
+        for (size_t i = 0; i + 2 < excess.size(); i += 3)
+        {
+            auto &to = back[tile_key(excess[i], excess[i + 1], excess[i + 2])];
+            to.insert(to.end(), {excess[i], excess[i + 1], excess[i + 2]});
+        }
+        PagingJob job;
+        job.writes.assign(back.begin(), back.end());
+        paging_submit(std::move(job));
+    }
+    if (xyz.empty())
+    {
+        if (page_in_spilled)  // the queue has drained: what spilled over comes back now
+        {
+            page_in_spilled = false;
+            PagingJob job;
+            job.load = true;
+            job.load_box = LocalMap_Points;
+            paging_submit(std::move(job));
+        }
+        return;
+    }
+    const double begin = omp_get_wtime();
+    PointVector add;
+    std::unordered_map<int64_t, std::vector<float>> back;
+    for (size_t i = 0; i + 2 < xyz.size(); i += 3)
+    {
+        if (inside(&xyz[i], LocalMap_Points))
+        {
+            PointType p;
+            p.x = xyz[i]; p.y = xyz[i + 1]; p.z = xyz[i + 2];
+            add.push_back(p);
+        }
+        else
+        {
+            auto &to = back[tile_key(xyz[i], xyz[i + 1], xyz[i + 2])];
+            to.insert(to.end(), {xyz[i], xyz[i + 1], xyz[i + 2]});
+        }
+    }
+    if (!add.empty()) ikdtree.Add_Points(add, true);  // its own filter_size_map downsampling
+    if (!back.empty())
+    {
+        PagingJob job;
+        job.writes.assign(back.begin(), back.end());
+        paging_submit(std::move(job));
+    }
+    paged_in_total += add.size();
+    page_in_max_ms = std::max(page_in_max_ms, (omp_get_wtime() - begin) * 1000.0);
+}
+size_t page_in_queue_points()
+{
+    std::lock_guard<std::mutex> lock(paging_mutex);
+    return paged_ready.size() / 3;
+}
+
 void lasermap_fov_segment()
 {
     cub_needrm.clear();
@@ -247,6 +509,7 @@ void lasermap_fov_segment()
         Localmap_Initialized = true;
         return;
     }
+    if (!paging_dir.empty()) page_in_some();
     float dist_to_map_edge[3][2];
     bool need_move = false;
     for (int i = 0; i < 3; i++){
@@ -276,8 +539,23 @@ void lasermap_fov_segment()
 
     points_cache_collect();
     double delete_begin = omp_get_wtime();
+    int paged_out = 0;
+    if (cub_needrm.size() > 0 && !paging_dir.empty()) paged_out = page_out(cub_needrm, LocalMap_Points);
     if(cub_needrm.size() > 0) kdtree_delete_counter = ikdtree.Delete_Point_Boxes(cub_needrm);
+    int voxels_pruned = 0;
+    if (cub_needrm.size() > 0 && map_pub_incremental && map_voxel_size > 0)
+        voxels_pruned = prune_map_voxels();
+    if (cub_needrm.size() > 0 && trim_after_delete) malloc_trim(0);
     kdtree_delete_time = omp_get_wtime() - delete_begin;
+    // Local map box moved: how much it forgot and what is left (ikd-tree deletes lazily).
+    if (cub_needrm.size() > 0)
+        RCLCPP_INFO(rclcpp::get_logger("laserMapping"),
+                    "Local map moved: deleted %d points in %.1f ms, ikd-tree %d points (%d valid), "
+                    "voxel list %zu (dropped %d), paged out %d, read back %zu so far "
+                    "(at most %.1f ms a scan), %zu tiles on disk",
+                    kdtree_delete_counter, kdtree_delete_time * 1000.0, ikdtree.size(), ikdtree.validnum(),
+                    map_voxels.size(), voxels_pruned, paged_out, paged_in_total, page_in_max_ms,
+                    paged_tile_count.load());
 }
 
 void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::UniquePtr msg) 
@@ -590,14 +868,42 @@ void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub
         RGBpointBodyToWorld(&laserCloudFullRes->points[i], \
                             &laserCloudWorld->points[i]);
     }
-    *pcl_wait_pub += *laserCloudWorld;
+    if (map_voxel_size > 0)
+    {
+        // Only points in cubes not filled yet: a standing robot or a revisited place adds nothing.
+        for (const auto &p : laserCloudWorld->points)
+        {
+            const int64_t ix = static_cast<int64_t>(std::floor(p.x / map_voxel_size)) + (1 << 20);
+            const int64_t iy = static_cast<int64_t>(std::floor(p.y / map_voxel_size)) + (1 << 20);
+            const int64_t iz = static_cast<int64_t>(std::floor(p.z / map_voxel_size)) + (1 << 20);
+            if (map_voxels.insert((ix << 42) | (iy << 21) | iz).second)
+                pcl_wait_pub->push_back(p);
+        }
+    }
+    else
+    {
+        *pcl_wait_pub += *laserCloudWorld;
+    }
+
+    if (map_pub_incremental && pcl_wait_pub->empty()) return;  // nothing new (standing robot)
 
     sensor_msgs::msg::PointCloud2 laserCloudmsg;
-    pcl::toROSMsg(*pcl_wait_pub, laserCloudmsg);
+    if (map_pub_incremental)
+    {
+        // Only x y z: all the recording, bag_to_map and KISS read (16 instead of 48 bytes a point).
+        pcl::PointCloud<pcl::PointXYZ> xyz;
+        pcl::copyPointCloud(*pcl_wait_pub, xyz);
+        pcl::toROSMsg(xyz, laserCloudmsg);
+    }
+    else
+    {
+        pcl::toROSMsg(*pcl_wait_pub, laserCloudmsg);
+    }
     // laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time);
     laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
     laserCloudmsg.header.frame_id = "camera_init";
     pubLaserCloudMap->publish(laserCloudmsg);
+    if (map_pub_incremental) pcl_wait_pub->clear();  // sent; whoever records the topic keeps it
 
     // sensor_msgs::msg::PointCloud2 laserCloudMap;
     // pcl::toROSMsg(*featsFromMap, laserCloudMap);
@@ -801,6 +1107,11 @@ public:
         this->declare_parameter<bool>("publish.path_en", true);
         this->declare_parameter<bool>("publish.effect_map_en", false);
         this->declare_parameter<bool>("publish.map_en", false);
+        this->declare_parameter<double>("publish.map_voxel_size", 0.0);
+        this->declare_parameter<bool>("publish.map_incremental", false);
+        this->declare_parameter<bool>("mapping.trim_after_delete", false);
+        this->declare_parameter<std::string>("mapping.paging_dir", "");
+        this->declare_parameter<double>("mapping.paging_tile", 20.0);
         this->declare_parameter<bool>("publish.scan_publish_en", true);
         this->declare_parameter<bool>("publish.dense_publish_en", true);
         this->declare_parameter<bool>("publish.scan_bodyframe_pub_en", true);
@@ -837,6 +1148,19 @@ public:
         this->get_parameter_or<bool>("publish.path_en", path_en, true);
         this->get_parameter_or<bool>("publish.effect_map_en", effect_pub_en, false);
         this->get_parameter_or<bool>("publish.map_en", map_pub_en, false);
+        this->get_parameter_or<double>("publish.map_voxel_size", map_voxel_size, 0.0);
+        this->get_parameter_or<bool>("publish.map_incremental", map_pub_incremental, false);
+        this->get_parameter_or<bool>("mapping.trim_after_delete", trim_after_delete, false);
+        this->get_parameter_or<std::string>("mapping.paging_dir", paging_dir, "");
+        this->get_parameter_or<double>("mapping.paging_tile", paging_tile, 20.0);
+        if (!paging_dir.empty())
+        {
+            // A new folder every start: the tiles are in this start's camera_init.
+            paging_dir += "/" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+            std::filesystem::create_directories(paging_dir);
+            std::thread(paging_worker).detach();  // the disk work, for as long as FAST-LIO runs
+            RCLCPP_INFO(this->get_logger(), "Paging the local map to %s", paging_dir.c_str());
+        }
         this->get_parameter_or<bool>("publish.scan_publish_en", scan_pub_en, true);
         this->get_parameter_or<bool>("publish.dense_publish_en", dense_pub_en, true);
         this->get_parameter_or<bool>("publish.scan_bodyframe_pub_en", scan_body_pub_en, true);
@@ -924,7 +1248,7 @@ public:
         }
         else
         {
-            sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::SensorDataQoS(), standard_pcl_cbk);
+            sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::QoS(20), standard_pcl_cbk);
         }
         sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 10, imu_cbk);
         pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
@@ -1014,6 +1338,14 @@ private:
             }
             int featsFromMapNum = ikdtree.validnum();
             kdtree_size_st = ikdtree.size();
+            // Our log: the ikd-tree size every 5 s (sensor time), to follow it against the RAM use.
+            static double last_size_log = 0.0;
+            if (lidar_end_time - last_size_log >= 5.0)
+            {
+                last_size_log = lidar_end_time;
+                RCLCPP_INFO(this->get_logger(), "ikd-tree size: %d points (%d valid), page-in queue %zu",
+                            kdtree_size_st, featsFromMapNum, page_in_queue_points());
+            }
             
             // cout<<"[ mapping ]: In num: "<<feats_undistort->points.size()<<" downsamp "<<feats_down_size<<" Map num: "<<featsFromMapNum<<"effect num:"<<effct_feat_num<<endl;
 
@@ -1114,6 +1446,13 @@ private:
 
     void map_save_callback(std_srvs::srv::Trigger::Request::ConstSharedPtr req, std_srvs::srv::Trigger::Response::SharedPtr res)
     {
+        if (map_pub_incremental)
+        {
+            // Only the last increment is in RAM; the map is the sum of the /Laser_map messages.
+            res->success = false;
+            res->message = "publish.map_incremental: the map is on /Laser_map, build it from the recording";
+            return;
+        }
         RCLCPP_INFO(this->get_logger(), "Saving map to %s...", map_file_path.c_str());
         if (pcd_save_en)
         {

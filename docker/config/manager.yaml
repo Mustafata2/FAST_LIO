@@ -1,0 +1,9 @@
+# fastlio_manager in the container (docker-compose.yml mounts this folder as /config).
+fastlio_manager:
+  ros__parameters:
+    use_sim_time: true            # false on the robot
+    fastlio_config: "/config/fast_lio_livox.yaml"
+    fastlio_args: ""              # more ros args for FAST-LIO, e.g. "-p mapping.det_range:=30.0"
+    odom_topic: "/Odometry"
+    start_timeout: 60.0           # s to wait for the first odometry
+    stop_timeout: 20.0            # s to wait after Ctrl+C before killing

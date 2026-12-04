@@ -1,0 +1,26 @@
+# FAST-LIO in a container, off until a ROS service starts it.
+#   docker compose build        # once, and after the code changes
+#   docker compose up -d        # fastlio_manager runs; FAST-LIO is off
+#   ros2 service call /fastlio/start std_srvs/srv/Trigger    (from the host or any ROS machine)
+#   ros2 service call /fastlio/stop std_srvs/srv/Trigger
+#   docker compose down         # stops FAST-LIO cleanly if it is running
+services:
+  fastlio:
+    build:
+      context: ..                           # repository root
+      dockerfile: docker/Dockerfile
+    image: fastlio:subt
+    network_mode: host                      # same ROS network as the lidar, IMU and the rest
+    ipc: host                               # DDS shared memory between host and container
+    restart: unless-stopped
+    stop_grace_period: 30s                  # fastlio_manager gives FAST-LIO 20 s to stop
+    environment:
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+      # LOCALHOST does not reach the host from the container (tested), so not taken from the shell.
+      - ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
+      # The container runs as root: its DDS shared memory files in /dev/shm would be root's, and a
+      # host user could not open them (tested: nothing arrives). UDP only works for every user.
+      - FASTDDS_BUILTIN_TRANSPORTS=UDPv4
+    volumes:
+      - ./config:/config:ro                 # manager.yaml and FAST-LIO's yaml: edit without a rebuild
+      - ${MAPS_DIR:-./maps}:/maps           # FAST-LIO's /map_save writes /maps/fastlio_map.pcd

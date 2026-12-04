@@ -1,0 +1,72 @@
+# FAST-LIO for a Livox Mid-360 with our memory settings (used in our Livox simulation), mounted into
+# the container as /config/fast_lio_livox.yaml. Edit here; restart FAST-LIO, no rebuild needed.
+# FAST-LIO for the Livox box (sim.launch.py lidar:=livox). Same settings as fast_lio.yaml except
+# the sensor-specific ones, so the two LiDARs can be compared.
+/**:
+  ros__parameters:
+    use_sim_time: true
+    feature_extract_enable: false
+    # 20000 points per scan, every 3rd kept: about 6700, close to the Velodyne's 28800 / 4 = 7200.
+    point_filter_num: 3
+    max_iteration: 3
+    filter_size_surf: 0.2
+    filter_size_map: 0.2
+    # Local map box (ikd-tree): points outside it are deleted. Moves when the robot is within
+    # 1.5 x det_range of an edge and then shifts by at least det_range / 2, so it must be
+    # > 3.5 x det_range or it moves back and forth every scan (100 with 30 did). 120 with 30:
+    # moves every 15 m and keeps at least 45 m around the robot. 1000 with 100 never moved.
+    cube_side_length: 120.0
+    runtime_pos_log_enable: false
+    map_file_path: "/maps/fastlio_map.pcd"   # /map_save writes here (docker-compose.yml: ../../maps)
+
+    common:
+      lid_topic: "/livox/lidar"
+      imu_topic: "/livox/imu"
+      time_sync_en: false
+      time_offset_lidar_to_imu: 0.0
+
+    preprocess:
+      lidar_type: 1  # Livox CustomMsg
+      scan_line: 4
+      scan_rate: 10
+      timestamp_unit: 3  # unused for CustomMsg, offset_time is read in ns
+      blind: 0.5
+
+    mapping:
+      acc_cov: 0.1
+      gyr_cov: 0.1
+      b_acc_cov: 0.0001
+      b_gyr_cov: 0.0001
+      fov_degree: 360.0
+      det_range: 30.0          # was 100 (Mid-360 range ~40 m)
+      # Our patch: malloc_trim(0) after the box deletes points, so the freed memory goes back to
+      # the system and the RSS follows the ikd-tree down (otherwise it stays at its largest).
+      # About 4 ms per box move (every ~15 m).
+      trim_after_delete: true
+      extrinsic_est_en: false
+      # LiDAR in the IMU frame, from the model (and FAST-LIO's mid360.yaml).
+      extrinsic_T: [-0.011, -0.02329, 0.04412]
+      extrinsic_R: [1.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0,
+                    0.0, 0.0, 1.0]
+
+    publish:
+      path_en: true
+      scan_publish_en: true
+      dense_publish_en: false
+      scan_bodyframe_pub_en: false
+      # Adds the current scan to the map once a second and publishes it on /Laser_map;
+      # this is the cloud /map_save writes.
+      map_en: true
+      # Our patch: keep one /Laser_map point per cube of this size (m), so a standing robot or a
+      # revisited place adds nothing. 0 = as upstream, every scan added whole (grows with time).
+      map_voxel_size: 0.2
+      # Our patch: /Laser_map carries only the points added since the last message, and FAST-LIO
+      # keeps nothing of it in RAM; FAST-LIO's /map_save then refuses. Set by
+      # fast_lio_livox.launch.py record_map (which also records the messages), not here.
+      map_incremental: false
+
+    # Needed for /map_save. Ctrl+C does not save anything in this ROS 2 version.
+    pcd_save:
+      pcd_save_en: true
+      interval: -1

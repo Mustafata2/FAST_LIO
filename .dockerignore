@@ -1,0 +1,12 @@
+# docker/Dockerfile copies this repository; git history, docs and logs are not needed (~270 MB).
+.git
+include/ikd-Tree/.git
+.github
+doc
+build
+Log/*.txt
+Log/*.csv
+Log/*.png
+Log/*.pdf
+PCD/*.pcd
+docker/maps

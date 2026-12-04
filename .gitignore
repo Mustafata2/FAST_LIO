@@ -6,3 +6,7 @@ Log/*.pdf
 .vscode/c_cpp_properties.json
 .vscode/settings.json
 PCD/*.pcd
+
+# docker compose: /map_save output (docker/maps), kept out of git
+docker/maps/*
+!docker/maps/.gitkeep

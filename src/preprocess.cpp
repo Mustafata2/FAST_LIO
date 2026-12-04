@@ -361,6 +361,10 @@ void Preprocess::velodyne_handler(const sensor_msgs::msg::PointCloud2::UniquePtr
       int layer = pl_orig.points[i].ring;
       if (layer >= N_SCANS)
         continue;
+      // A no-return beam from gpu_lidar is an inf point; the blind test below would keep it.
+      if (!std::isfinite(pl_orig.points[i].x) || !std::isfinite(pl_orig.points[i].y) ||
+          !std::isfinite(pl_orig.points[i].z))
+        continue;
       added_pt.x = pl_orig.points[i].x;
       added_pt.y = pl_orig.points[i].y;
       added_pt.z = pl_orig.points[i].z;
