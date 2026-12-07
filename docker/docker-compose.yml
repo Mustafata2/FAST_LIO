@@ -1,6 +1,7 @@
 # FAST-LIO in a container, off until a ROS service starts it.
 #   docker compose build        # once, and after the code changes
 #   docker compose up -d        # fastlio_manager runs; FAST-LIO is off
+#   RECORD_MAP=false docker compose up -d     # the same, without map recording this time
 #   ros2 service call /fastlio/start std_srvs/srv/Trigger    (from the host or any ROS machine)
 #   ros2 service call /fastlio/stop std_srvs/srv/Trigger
 #   docker compose down         # stops FAST-LIO cleanly if it is running
@@ -21,6 +22,9 @@ services:
       # The container runs as root: its DDS shared memory files in /dev/shm would be root's, and a
       # host user could not open them (tested: nothing arrives). UDP only works for every user.
       - FASTDDS_BUILTIN_TRANSPORTS=UDPv4
+      # RECORD_MAP=false docker compose up -d: no map recording this time. Not set: config/manager.yaml.
+      - RECORD_MAP=${RECORD_MAP:-}
     volumes:
       - ./config:/config:ro                 # manager.yaml and FAST-LIO's yaml: edit without a rebuild
-      - ${MAPS_DIR:-./maps}:/maps           # FAST-LIO's /map_save writes /maps/fastlio_map.pcd
+      - ${MAPS_DIR:-./maps}:/maps           # map recordings (fastlio_bags/<time>), /map_save's pcd
+      - /etc/localtime:/etc/localtime:ro    # the host's time zone: recording folders named in local time

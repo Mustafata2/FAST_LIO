@@ -62,9 +62,9 @@
       # revisited place adds nothing. 0 = as upstream, every scan added whole (grows with time).
       map_voxel_size: 0.2
       # Our patch: /Laser_map carries only the points added since the last message, and FAST-LIO
-      # keeps nothing of it in RAM; FAST-LIO's /map_save then refuses. Set by
-      # fast_lio_livox.launch.py record_map (which also records the messages), not here.
-      map_incremental: false
+      # keeps nothing of it in RAM, so its memory does not grow with the map; FAST-LIO's /map_save
+      # then refuses. The map is kept only where /Laser_map is recorded (manager.yaml record_map).
+      map_incremental: true
 
     # Needed for /map_save. Ctrl+C does not save anything in this ROS 2 version.
     pcd_save:

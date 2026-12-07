@@ -21,5 +21,6 @@ setup(
     license='Apache-2.0',
     entry_points={'console_scripts': [
         'manager = fastlio_manager.manager:main',
+        'bag_to_map = fastlio_manager.bag_to_map:main',
     ]},
 )

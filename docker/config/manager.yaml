@@ -7,3 +7,10 @@ fastlio_manager:
     odom_topic: "/Odometry"
     start_timeout: 60.0           # s to wait for the first odometry
     stop_timeout: 20.0            # s to wait after Ctrl+C before killing
+    # ros2 bag records /Laser_map /tf /tf_static to <maps_dir>/fastlio_bags/<time>, only that. FAST-LIO's
+    # map_incremental (fast_lio_livox.yaml, on) is what keeps the map out of RAM: with it, the recording
+    # is the only place the map is kept.
+    record_map: true
+    maps_dir: "/maps"            # docker-compose.yml: docker/maps on the host
+    bag_cache: 1000000            # bytes held in RAM before writing (at 20-60 KB/s: 17-55 s)
+    bag_split: 60                 # s, a new file this often
