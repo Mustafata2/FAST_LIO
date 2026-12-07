@@ -7,6 +7,7 @@ The container runs `fastlio_manager`. FAST-LIO itself is off until a service sta
 | `/fastlio/start` | `std_srvs/srv/Trigger` | Starts the map recording, then FAST-LIO, and waits for its first `/Odometry` (up to `start_timeout`, 60 s). Does nothing if it is already running. |
 | `/fastlio/stop` | `std_srvs/srv/Trigger` | Stops FAST-LIO like Ctrl+C, then the recording. |
 | `/fastlio/status` | `std_srvs/srv/Trigger` | Running or not, for how long, when the last odometry came, where it records. |
+| `/fastlio/save_map` | `std_srvs/srv/Trigger` | The last recording as one `.pcd`, next to it: `maps/fastlio_bags/<folder>.pcd`. During a run: the map so far, the last seconds may be missing; after `/fastlio/stop`: complete. |
 
 Every start is a new FAST-LIO process: it starts over in its own `camera_init` frame. It publishes `camera_init -> body`, `/Odometry` and its clouds; nothing else (no `map` frame).
 
@@ -64,7 +65,7 @@ With `record_map: true` (the default, `config/manager.yaml`) every start records
 
 - If FAST-LIO stops by itself, the recording is stopped too and closes cleanly (tested with `kill -9`: nothing lost).
 - If the whole computer or container goes down, what was still in the 1 MB cache is lost: at 20-60 KB/s, the last 17-55 s.
-- FAST-LIO's `/map_save` refuses (it holds no map); the map is the sum of the pieces. `bag_to_map` (in the image) adds them up into one `.pcd`, one point per 0.2 m cube:
+- FAST-LIO's `/map_save` refuses (it holds no map); the map is the sum of the pieces. `ros2 service call /fastlio/save_map std_srvs/srv/Trigger` adds up the last recording into `maps/fastlio_bags/<folder>.pcd`, one point per 0.2 m cube (after a container restart: the newest recording). For another recording, run `bag_to_map` (in the image) yourself:
 
   ```bash
   docker compose exec fastlio /entrypoint.sh ros2 run fastlio_manager bag_to_map /maps/fastlio_bags/2026-12-04_15-56-32 -o /maps/map.pcd

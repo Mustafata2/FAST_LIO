@@ -4,6 +4,8 @@
                    with record_map, first a recording of /Laser_map to maps_dir/fastlio_bags/<time>
   /fastlio/stop    stop it like Ctrl+C, so it shuts down cleanly, then the recording
   /fastlio/status  running or not, for how long, when the last odometry came, where it records
+  /fastlio/save_map  the last recording to one .pcd next to it (<folder>.pcd), with bag_to_map;
+                   during a run: the map so far (the last seconds may still be in the recorder's cache)
 
 FAST-LIO runs as a process of its own, so every start is a fresh FAST-LIO (its state lives in
 global variables, a restart inside one process would have to reset them all). It publishes
@@ -55,6 +57,7 @@ class Manager(Node):
         self.started_at = None  # time.monotonic() of the last start
         self.odom_time = None   # time.monotonic() of the last odometry
         self.lock = threading.Lock()  # one start, stop or check at a time
+        self.saving = threading.Lock()  # one save_map at a time
 
         # Reentrant + multithreaded: start waits for odometry, which arrives in another callback.
         group = ReentrantCallbackGroup()
@@ -63,6 +66,7 @@ class Manager(Node):
         self.create_service(Trigger, '/fastlio/start', self.start, callback_group=group)
         self.create_service(Trigger, '/fastlio/stop', self.stop, callback_group=group)
         self.create_service(Trigger, '/fastlio/status', self.status, callback_group=group)
+        self.create_service(Trigger, '/fastlio/save_map', self.save_map, callback_group=group)
         self.create_timer(1.0, self.check, callback_group=group)
         if not self.config:
             self.get_logger().warn('fastlio_config is empty: FAST-LIO would start with its defaults')
@@ -141,6 +145,37 @@ class Manager(Node):
             message += ', NOT recording (the recorder stopped)'
         return self.reply(response, True, message, log=False)
 
+    def save_map(self, request, response):
+        """The last recording (after a container restart: the newest folder) to <folder>.pcd."""
+        if not self.saving.acquire(blocking=False):
+            return self.reply(response, False, 'A map is already being saved')
+        try:
+            folder = Path(self.bag_dir) if self.bag_dir else None
+            if folder is None or not folder.exists():
+                folders = sorted(p for p in (Path(self.maps_dir) / 'fastlio_bags').glob('*') if p.is_dir())
+                if not folders:
+                    return self.reply(response, False, f'No recording in {self.maps_dir}/fastlio_bags')
+                folder = folders[-1]
+            out = folder.with_suffix('.pcd')
+            self.get_logger().info(f'Saving the map of {folder} to {out}')
+            done = subprocess.run(['ros2', 'run', 'fastlio_manager', 'bag_to_map', str(folder), '-o', str(out)],
+                                  capture_output=True, text=True)
+            still_recording = self.recording() and folder == Path(self.bag_dir)
+            lines = done.stdout.strip().splitlines()
+            message = lines[-1] if lines else ''  # '<out>: N points in map'
+            if done.returncode != 0 or message.endswith(': 0 points in map'):
+                out.unlink(missing_ok=True)
+                if still_recording:
+                    return self.reply(response, False, 'Nothing on disk yet: the recorder writes each time '
+                                      f'{self.bag_cache} bytes have gathered; try again later or after stop')
+                why = (lines + done.stderr.strip().splitlines())[-1:]
+                return self.reply(response, False, f'No map in {folder}: {" ".join(why)}')
+            if still_recording:
+                message += ' (still recording: what is not on disk yet is missing)'
+            return self.reply(response, True, message)
+        finally:
+            self.saving.release()
+
     # --- once a second ---
 
     def check(self):
@@ -184,8 +219,12 @@ class Manager(Node):
 
     def reply(self, response, ok, message, log=True):
         response.success, response.message = ok, message
-        if log:
-            (self.get_logger().info if ok else self.get_logger().error)(message)
+        # One logging call per severity: rclpy refuses a call site whose severity changes, and the
+        # node would die (seen: a failed save_map, then a start).
+        if log and ok:
+            self.get_logger().info(message)
+        elif log:
+            self.get_logger().error(message)
         return response
 
 

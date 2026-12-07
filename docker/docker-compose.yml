@@ -4,6 +4,7 @@
 #   RECORD_MAP=false docker compose up -d     # the same, without map recording this time
 #   ros2 service call /fastlio/start std_srvs/srv/Trigger    (from the host or any ROS machine)
 #   ros2 service call /fastlio/stop std_srvs/srv/Trigger
+#   ros2 service call /fastlio/save_map std_srvs/srv/Trigger   (the recording to maps/fastlio_bags/<time>.pcd)
 #   docker compose down         # stops FAST-LIO cleanly if it is running
 services:
   fastlio:
